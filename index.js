@@ -147,7 +147,13 @@ async function refreshCECompilers() {
             let data = '';
             resp.on('data', (chunk) => data += chunk);
             resp.on('end', () => {
-                const jsdata = JSON.parse(data);
+                let jsdata = null;
+                try {
+                    jsdata = JSON.parse(data);
+                } catch (e) {
+                    reject(e);
+                    return;
+                }
                 const compilers = {};
                 const compilers_semvers = {};
                 _.each(jsdata, (obj) => {
@@ -171,7 +177,11 @@ function fetchCELibraries(language) {
             let data = '';
             resp.on('data', (chunk) => data += chunk);
             resp.on('end', () => {
-                resolve(JSON.parse(data));
+                try {
+                    resolve(JSON.parse(data));
+                } catch (e) {
+                    reject(e);
+                }
             });
         }).on('error', (err) => {
             console.error(err);
@@ -343,9 +353,38 @@ function rejectDotSegments(req, res, next) {
     next();
 }
 
+// Route parameters end up in file paths and database keys, so each must be one plain path segment of sane length.
+const routeParamNames = ['libraryid', 'version', 'buildhash', 'library', 'library_version', 'compiler',
+    'compiler_version', 'compiler_id', 'arch', 'libcxx', 'dt', 'commithash', 'commit_hash'];
+
+function rejectUnsafeParam(req, res, next, value) {
+    if (value === '.' || value === '..' || value.length > 200 || /[/\\\0]/.test(value)) {
+        res.sendStatus(400);
+        return;
+    }
+    next();
+}
+
+// Express 4 does not catch a rejected promise from an async handler: without this the rejection is unhandled
+// and node exits. Pass it to the error handler instead.
+function safely(handler) {
+    return (req, res, next) => Promise.resolve(handler(req, res, next)).catch(next);
+}
+
+function handleError(err, req, res, next) {
+    if (res.headersSent) {
+        next(err);
+        return;
+    }
+    if (err.name !== 'UnauthorizedError') console.error(err);
+    res.sendStatus(err.status || 500);
+}
+
 function main() {
     modifiedDt = new Date();
     const proxy = newProxy();
+
+    for (const name of routeParamNames) webServer.param(name, rejectUnsafeParam);
 
     webServer
         .use(cors())
@@ -417,14 +456,14 @@ function main() {
         .get('/healthcheck', nocache, async (req, res) => {
             res.send('OK');
         })
-        .get('/reinitialize', nocache, async (req, res) => {
+        .get('/reinitialize', nocache, safely(async (req, res) => {
             await refreshCECompilers();
             await refreshCELibraries();
             await refreshConanLibraries(true);
             await compilerVariantsCache.refresh();
             modifiedDt = new Date();
             res.send('done');
-        })
+        }))
         .options('/libraries/cpp', libraryexpireheaders, async (req, res) => {
             res.send();
         })
@@ -587,14 +626,14 @@ function main() {
                 res.send(e);
             }
         })
-        .get('/annotations/:libraryid/:version/:buildhash', expireshourly, async (req, res) => {
+        .get('/annotations/:libraryid/:version/:buildhash', expireshourly, safely(async (req, res) => {
             const data = await annotations.readAnnotations(req.params.libraryid, req.params.version, req.params.buildhash);
             res.send(data);
-        })
-        .get('/annotations/:libraryid/:version', expireshourly, async (req, res) => {
+        }))
+        .get('/annotations/:libraryid/:version', expireshourly, safely(async (req, res) => {
             const data = await annotations.readAllAnnotations(req.params.libraryid, req.params.version);
             res.send(data);
-        })
+        }))
         .post('/annotations/:libraryid/:version/:buildhash', nocache, async (req, res) => {
             const data = req.body;
             try {
@@ -760,7 +799,7 @@ function main() {
                 res.sendStatus(404);
             }
         })
-        .use('/cpp_library_build_results/:library/:library_version/:commit_hash', async (req, res) => {
+        .use('/cpp_library_build_results/:library/:library_version/:commit_hash', safely(async (req, res) => {
             const view = new CppBuildResultsView(
                 buildlogging,
                 new RemoteAnnotations(conanserverurl),
@@ -769,11 +808,11 @@ function main() {
                 compilersemvers
             );
             res.send(await view.get(req.params.library, req.params.library_version, req.params.commit_hash, req.query.allcompilers === '1'));
-        })
-        .use('/cpp_compiler_build_results/:compiler_id', async (req, res) => {
+        }))
+        .use('/cpp_compiler_build_results/:compiler_id', safely(async (req, res) => {
             const view = new CppCompilerBuildResultsView(compilernames, compilersemvers, compilerVariantsCache);
             res.send(await view.get(req.params.compiler_id));
-        })
+        }))
         .use(['/v1', '/v2'], rejectDotSegments)
         .use('/v1', (req, res, next) => {
             req.url = `/v1${req.url}`;
@@ -792,6 +831,7 @@ function main() {
             next();
         })
         .use(express.static('html'))
+        .use(handleError)
         .listen(1080);
 }
 
@@ -800,4 +840,10 @@ buildlogging.connect().then(refreshCECompilers).then(refreshCELibraries).then(()
 }).then(() => {
     compilerVariantsCache.refresh().catch(e => console.error('compilerVariantsCache initial refresh failed:', e));
     return main();
+});
+
+// Last resort for a rejection no handler caught (for example a directory scan failing in the background):
+// log it and keep serving, rather than letting one bad request or stray file take the process down.
+process.on('unhandledRejection', (reason) => {
+    console.error('Unhandled rejection:', reason);
 });
