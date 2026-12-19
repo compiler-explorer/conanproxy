@@ -6,7 +6,6 @@ const
     { CppBuildResultsView } = require('./cpp-build-results'),
     { CppCompilerBuildResultsView, CompilerVariantsCache } = require('./cpp-compiler-build-results'),
     { is_restricted_compiler } = require('./compiler-restrictions'),
-    path = require('path'),
     express = require('express'),
     { expressjwt } = require('express-jwt'),
     jwt = require('jsonwebtoken'),
@@ -317,6 +316,31 @@ async function login(password) {
             reject('Invalid login');
         }
     });
+}
+
+// Conan paths are made of names, versions, hashes and file names: never `.` or `..`.
+// Decode until stable so an encoded dot or slash can't hide one.
+function hasDotSegment(url) {
+    let p = url.split('?')[0];
+    for (let i = 0; i < 4; i++) {
+        let decoded;
+        try {
+            decoded = decodeURIComponent(p);
+        } catch (e) {
+            return true;
+        }
+        if (decoded === p) break;
+        p = decoded;
+    }
+    return p.split(/[/\\]/).some(segment => segment === '.' || segment === '..');
+}
+
+function rejectDotSegments(req, res, next) {
+    if (hasDotSegment(req.originalUrl)) {
+        res.sendStatus(400);
+        return;
+    }
+    next();
 }
 
 function main() {
@@ -677,9 +701,7 @@ function main() {
             );
             res.send(builds);
         })
-        .get('/webfonts/:font', async (req, res) => {
-            res.send(await fs.readFile(path.join('node_modules/@fortawesome/fontawesome-free/webfonts', req.params.font)));
-        })
+        .use('/webfonts', express.static('node_modules/@fortawesome/fontawesome-free/webfonts'))
         .get('/fontawesome-free.min.css', async (req, res) => {
             res.setHeader('Content-Type', 'text/css; charset=utf-8');
             res.send(await fs.readFile('node_modules/@fortawesome/fontawesome-free/css/all.min.css'));
@@ -752,6 +774,7 @@ function main() {
             const view = new CppCompilerBuildResultsView(compilernames, compilersemvers, compilerVariantsCache);
             res.send(await view.get(req.params.compiler_id));
         })
+        .use(['/v1', '/v2'], rejectDotSegments)
         .use('/v1', (req, res, next) => {
             req.url = `/v1${req.url}`;
             proxy.web(req, res, { target: conanserverurl, changeOrigin: true }, e => {
