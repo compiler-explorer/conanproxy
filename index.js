@@ -7,6 +7,8 @@ const
     { CppCompilerBuildResultsView, CompilerVariantsCache } = require('./cpp-compiler-build-results'),
     { is_restricted_compiler } = require('./compiler-restrictions'),
     { guardConanApi, forwardParsedBody } = require('./conan-paths'),
+    { PublicExport } = require('./public-export'),
+    { S3Client } = require('@aws-sdk/client-s3'),
     express = require('express'),
     { expressjwt } = require('express-jwt'),
     jwt = require('jsonwebtoken'),
@@ -20,6 +22,7 @@ const
 
 const conanserverurl = process.env.CONANSERVERURL || 'http://127.0.0.1:9300';
 const ceserverurl = 'https://godbolt.org';
+const port = 1080;
 
 const userhome = "/home/ce";
 const conanserverroot = userhome + "/.conan_server";
@@ -33,7 +36,6 @@ let allFortranLibrariesAndVersions = null;
 let allGoLibrariesAndVersions = null;
 
 let availableLibrariesAndVersions = {};
-let availableLibraryIds = [];
 
 let modifiedDt = null;
 
@@ -49,7 +51,7 @@ const cepassword = process.env.CEPASSWORD;
 async function getConanBinaries(library, version) {
     return new Promise((resolve, reject) => {
         const filteredlibrary = library.match(/([\w_-]*)/i)[1];
-        const filteredversion = version.match(/([\w0-9_.-]*)/i)[1];
+        const filteredversion = version.match(/([\w0-9_.+-]*)/i)[1];
         if (filteredlibrary && filteredversion) {
             const libandver = `${filteredlibrary}/${filteredversion}`;
 
@@ -58,6 +60,11 @@ async function getConanBinaries(library, version) {
                 let data = '';
                 resp.on('data', (chunk) => data += chunk);
                 resp.on('end', () => {
+                    if (resp.statusCode === 404) {
+                        resolve({ possibleCombinations: [], perCompiler: {} });
+                        return;
+                    }
+
                     let jsdata = null;
                     try {
                         jsdata = JSON.parse(data);
@@ -216,56 +223,75 @@ function newProxy() {
 }
 
 async function refreshConanLibraries(forceall) {
-    availableLibraryIds = [];
-    availableLibrariesAndVersions = {};
+    const librariesAndVersions = {};
     const reDot = new RegExp(/\./, 'g');
 
-    fs.opendir(`${conanserverroot}/data`).then(async (libraryDirs) => {
-        for await (const libraryDir of libraryDirs) {
-            const libraryId = libraryDir.name;
-            availableLibraryIds.push(libraryId);
-            let language = 'cpp';
-            let ceLib;
+    for await (const libraryDir of await fs.opendir(`${conanserverroot}/data`)) {
+        if (!libraryDir.isDirectory()) continue;
+        const libraryId = libraryDir.name;
+        let language = 'cpp';
+        let ceLib;
 
-            if (libraryId.startsWith('go_')) {
-                ceLib = _.find(allGoLibrariesAndVersions, (lib) => `go_${lib.id}` === libraryId);
-                if (ceLib) language = 'go';
-            } else {
-                ceLib = _.find(allCppLibrariesAndVersions, (lib) => lib.id === libraryId);
-                if (!ceLib) {
-                    ceLib = _.find(allRustLibrariesAndVersions, (lib) => lib.id === libraryId);
-                    if (ceLib) {
-                        language = 'rust';
-                    } else {
-                        ceLib = _.find(allFortranLibrariesAndVersions, (lib) => lib.id === libraryId);
-                        if (ceLib) language = 'fortran';
-                    }
+        if (libraryId.startsWith('go_')) {
+            ceLib = _.find(allGoLibrariesAndVersions, (lib) => `go_${lib.id}` === libraryId);
+            if (ceLib) language = 'go';
+        } else {
+            ceLib = _.find(allCppLibrariesAndVersions, (lib) => lib.id === libraryId);
+            if (!ceLib) {
+                ceLib = _.find(allRustLibrariesAndVersions, (lib) => lib.id === libraryId);
+                if (ceLib) {
+                    language = 'rust';
+                } else {
+                    ceLib = _.find(allFortranLibrariesAndVersions, (lib) => lib.id === libraryId);
+                    if (ceLib) language = 'fortran';
                 }
             }
+        }
 
-            if (!ceLib && forceall) ceLib = { name: libraryId, versions: {} };
+        if (!ceLib && forceall) ceLib = { name: libraryId, versions: {} };
+        if (!ceLib) continue;
 
-            if (ceLib) {
-                fs.opendir(`${conanserverroot}/data/${libraryId}`).then(async (versionDirs) => {
-                    for await (const versionDir of versionDirs) {
-                        let ceVersion = _.find(ceLib.versions, ver => ver.version === versionDir.name || ver.lookupversion === versionDir.name);
-                        if (!ceVersion && forceall) ceVersion = { id: versionDir.name.replace(reDot, '') };
-                        if (ceVersion) {
-                            if (!availableLibrariesAndVersions[libraryId]) {
-                                availableLibrariesAndVersions[libraryId] = {
-                                    name: ceLib.name,
-                                    language: language,
-                                    versions: {}
-                                };
-                            }
+        for await (const versionDir of await fs.opendir(`${conanserverroot}/data/${libraryId}`)) {
+            let ceVersion = _.find(ceLib.versions, ver => ver.version === versionDir.name || ver.lookupversion === versionDir.name);
+            if (!ceVersion && forceall) ceVersion = { id: versionDir.name.replace(reDot, '') };
+            if (ceVersion) {
+                if (!librariesAndVersions[libraryId]) {
+                    librariesAndVersions[libraryId] = {
+                        name: ceLib.name,
+                        language: language,
+                        versions: {}
+                    };
+                }
 
-                            availableLibrariesAndVersions[libraryId].versions[ceVersion.id] = versionDir.name;
-                        }
-                    }
-                });
+                librariesAndVersions[libraryId].versions[ceVersion.id] = versionDir.name;
             }
         }
-    });
+    }
+
+    availableLibrariesAndVersions = librariesAndVersions;
+}
+
+async function reinitialize() {
+    await refreshCECompilers();
+    await refreshCELibraries();
+    await refreshConanLibraries(true);
+    await compilerVariantsCache.refresh();
+    modifiedDt = new Date();
+}
+
+async function exportForever(bucket) {
+    const publicExport = new PublicExport(new S3Client({ region: 'us-east-1' }), bucket, `http://127.0.0.1:${port}`, buildlogging);
+    for (;;) {
+        try {
+            // If this fails, what we already know is still worth publishing.
+            await reinitialize().catch((e) => console.error('Public export:', e));
+            await publicExport.run(_.flatten(_.map(availableLibrariesAndVersions, (lib, id) =>
+                _.map(lib.versions, (version) => `${id}/${version}`))));
+        } catch (e) {
+            console.error('Public export:', e);
+        }
+        await new Promise((resolve) => setTimeout(resolve, 5 * 60 * 1000));
+    }
 }
 
 function nocache(req, res, next) {
@@ -378,6 +404,8 @@ function main() {
                 '/hasfailedbefore',
                 '/whathasfailedbefore',
                 '/allfailedbuilds',
+                '/failures',
+                /^\/failures\/.*/,
                 '/gh-commits.js',
                 /^\/failedbuilds\/.*/,
                 /^\/getlogging\/.*/,
@@ -410,11 +438,7 @@ function main() {
             res.send('OK');
         })
         .get('/reinitialize', nocache, safely(async (req, res) => {
-            await refreshCECompilers();
-            await refreshCELibraries();
-            await refreshConanLibraries(true);
-            await compilerVariantsCache.refresh();
-            modifiedDt = new Date();
+            await reinitialize();
             res.send('done');
         }))
         .options('/libraries/cpp', libraryexpireheaders, async (req, res) => {
@@ -466,15 +490,9 @@ function main() {
         .options('/binaries/:libraryid/:version', libraryexpireheaders, async (req, res) => {
             res.send();
         })
-        .get('/binaries/:libraryid/:version', libraryexpireheaders, async (req, res) => {
-            try {
-                const all = await getConanBinaries(req.params.libraryid, req.params.version);
-                res.send(all);
-            } catch (e) {
-                console.error(e);
-                res.send({});
-            }
-        })
+        .get('/binaries/:libraryid/:version', libraryexpireheaders, safely(async (req, res) => {
+            res.send(await getConanBinaries(req.params.libraryid, req.params.version));
+        }))
         .options('/downloadcshared/:libraryid/:version', libraryexpireheaders, async (req, res) => {
             res.send();
         })
@@ -594,7 +612,11 @@ function main() {
                 res.send("OK");
             } catch(e) {
                 res.sendStatus(404);
+                return;
             }
+            // The library builders write annotations right after uploading a package, so this covers both.
+            buildlogging.queueExport(`annotations/${req.params.libraryid}/${req.params.version}`);
+            buildlogging.queueExport(`binaries/${req.params.libraryid}/${req.params.version}`);
         })
         .post('/buildfailed', nocache, async (req, res) => {
             const data = req.body;
@@ -683,6 +705,12 @@ function main() {
             const builds = await buildlogging.listBuilds();
             res.send(builds);
         })
+        .get('/failures', expireshourly, safely(async (req, res) => {
+            res.send(await buildlogging.listFailedVersions());
+        }))
+        .get('/failures/:library/:library_version', expireshourly, safely(async (req, res) => {
+            res.send(await buildlogging.listFailuresForVersion(req.params.library, req.params.library_version));
+        }))
         .options('/failedbuilds/:library/:library_version', expireshourly, async (req, res) => {
             res.send();
         })
@@ -785,11 +813,13 @@ function main() {
         })
         .use(express.static('html'))
         .use(handleError)
-        .listen(1080);
+        .listen(port, () => {
+            if (process.env.PUBLIC_BUCKET) exportForever(process.env.PUBLIC_BUCKET);
+        });
 }
 
 buildlogging.connect().then(refreshCECompilers).then(refreshCELibraries).then(() => {
-    return refreshConanLibraries(true);
+    return refreshConanLibraries(true).catch(e => console.error('refreshConanLibraries initial refresh failed:', e));
 }).then(() => {
     compilerVariantsCache.refresh().catch(e => console.error('compilerVariantsCache initial refresh failed:', e));
     return main();

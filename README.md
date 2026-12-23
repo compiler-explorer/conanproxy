@@ -21,6 +21,13 @@ See https://github.com/compiler-explorer/infra/blob/main/setup-conan.sh
 Go to http://127.0.0.1:1080/
 
 
+## The public pages
+
+With `PUBLIC_BUCKET` set, the server copies the pages, the library and failure lists, the annotations and the build logs
+to that S3 bucket every few minutes (`public-export.js`), under the same paths. A page that people should be able to
+browse has to work from those copies alone.
+
+
 ## Why is this not typescript?!
 
 The unfortunate truth is that this appliction is set up to quickly iterate on and not easily testable without production data,
