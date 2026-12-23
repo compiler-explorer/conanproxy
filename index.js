@@ -6,6 +6,7 @@ const
     { CppBuildResultsView } = require('./cpp-build-results'),
     { CppCompilerBuildResultsView, CompilerVariantsCache } = require('./cpp-compiler-build-results'),
     { is_restricted_compiler } = require('./compiler-restrictions'),
+    { guardConanApi } = require('./conan-paths'),
     express = require('express'),
     { expressjwt } = require('express-jwt'),
     jwt = require('jsonwebtoken'),
@@ -68,6 +69,8 @@ async function getConanBinaries(library, version) {
                     const setPerCompiler = {};
                     const setOfCombinations = [];
                     _.each(jsdata, (obj, hash) => {
+                        // This runs in a stream callback, where a throw would take the whole process down.
+                        if (!obj || typeof obj !== 'object' || !obj.settings || typeof obj.settings !== 'object') return;
                         const compilerid = obj.settings['compiler.version'];
                         const compilername = compilernames[compilerid];
                         const compilertype = obj.settings['compiler'];
@@ -326,31 +329,6 @@ async function login(password) {
             reject('Invalid login');
         }
     });
-}
-
-// Conan paths are made of names, versions, hashes and file names: never `.` or `..`.
-// Decode until stable so an encoded dot or slash can't hide one.
-function hasDotSegment(url) {
-    let p = url.split('?')[0];
-    for (let i = 0; i < 4; i++) {
-        let decoded;
-        try {
-            decoded = decodeURIComponent(p);
-        } catch (e) {
-            return true;
-        }
-        if (decoded === p) break;
-        p = decoded;
-    }
-    return p.split(/[/\\]/).some(segment => segment === '.' || segment === '..');
-}
-
-function rejectDotSegments(req, res, next) {
-    if (hasDotSegment(req.originalUrl)) {
-        res.sendStatus(400);
-        return;
-    }
-    next();
 }
 
 // Route parameters end up in file paths and database keys, so each must be one plain path segment of sane length.
@@ -813,7 +791,7 @@ function main() {
             const view = new CppCompilerBuildResultsView(compilernames, compilersemvers, compilerVariantsCache);
             res.send(await view.get(req.params.compiler_id));
         }))
-        .use(['/v1', '/v2'], rejectDotSegments)
+        .use(['/v1', '/v2'], guardConanApi)
         .use('/v1', (req, res, next) => {
             req.url = `/v1${req.url}`;
             proxy.web(req, res, { target: conanserverurl, changeOrigin: true }, e => {
