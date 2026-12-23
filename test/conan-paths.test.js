@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert');
-const {canonicalConanPath, hasUnsafeBody, guardConanApi} = require('../conan-paths');
+const {canonicalConanPath, hasUnsafeBody, guardConanApi, forwardParsedBody} = require('../conan-paths');
 
 test('paths conan clients send pass through unchanged', () => {
     for (const path of [
@@ -79,30 +79,79 @@ test('bodies: file lists and ids pass, path tricks do not', () => {
     assert.strictEqual(hasUnsafeBody('/abs'), true);
 });
 
-function run(url, body, headers = {}) {
-    const req = {url, body, headers};
+function run(url, {method = 'GET', body, headers = {}, parsed = false} = {}) {
+    const req = {url, method, body, headers, _body: parsed};
     const result = {};
     guardConanApi(req, {sendStatus: status => { result.status = status; }}, () => { result.next = true; });
     return {...result, url: req.url};
 }
 
+const json = {'content-type': 'application/json'};
+
 test('middleware forwards the rebuilt path and keeps the query string', () => {
     assert.deepStrictEqual(run('/files/fmt/1.0/fmt/1.0/0/export/conanfile.py?signature=a.b.c%2F%3D'),
         {next: true, url: '/files/fmt/1.0/fmt/1.0/0/export/conanfile.py?signature=a.b.c%2F%3D'});
     assert.deepStrictEqual(run('/conans/search?q=fmt/*'), {next: true, url: '/conans/search?q=fmt/*'});
-    assert.deepStrictEqual(run('/conans/fmt/1.0/fmt/1.0/upload_urls', {'conanfile.py': 3}),
-        {next: true, url: '/conans/fmt/1.0/fmt/1.0/upload_urls'});
+    assert.strictEqual(run('/files/fmt/1.0/fmt/1.0/0/export/conanfile.py?signature=x', {method: 'PUT'}).next, true);
+    assert.strictEqual(run('/ping', {method: 'HEAD'}).next, true);
 });
 
-test('middleware refuses bad paths and bad bodies', () => {
-    assert.strictEqual(run('/conans/a/1/b/c/revisions/0/packages/z/revisions/0/files/%2fetc/hostname').status, 400);
-    assert.strictEqual(run('/conans/fmt/1.0/fmt/1.0/upload_urls', {'../../x': 3}).status, 400);
-    assert.strictEqual(run('/conans/fmt/1.0/fmt/1.0/upload_urls', {'../../x': 3}).next, undefined);
+test('middleware refuses bad paths whatever the method', () => {
+    const bad = '/conans/a/1/b/c/revisions/0/packages/z/revisions/0/files/%2fetc/hostname';
+    for (const method of ['GET', 'PUT', 'POST', 'DELETE']) assert.strictEqual(run(bad, {method}).status, 400);
 });
 
-test('middleware refuses JSON-like content types it has not parsed', () => {
+test('only reads, file uploads and upload_urls requests go through', () => {
+    const packages = '/conans/fmt/1.0/fmt/1.0/revisions/0/packages';
+    for (const method of ['DELETE', 'PATCH', 'TRACE', 'CONNECT', 'OPTIONS']) {
+        assert.strictEqual(run(packages, {method}).status, 405, method);
+    }
+    const ok = {method: 'POST', headers: json, parsed: true};
+    assert.strictEqual(run('/conans/fmt/1.0/fmt/1.0/upload_urls', {...ok, body: {'conanfile.py': 3}}).next, true);
+    assert.strictEqual(run('/conans/fmt/1.0/fmt/1.0/packages/abc/upload_urls', {...ok, body: {}}).next, true);
+    assert.strictEqual(run('/conans/fmt/1.0/fmt/1.0/packages/delete', {...ok, body: {}}).status, 400);
+    assert.strictEqual(run('/conans/fmt/1.0/fmt/1.0/remove_files', {...ok, body: {files: []}}).status, 400);
+});
+
+test('a POST body must be JSON that was parsed and checked here', () => {
     const url = '/conans/fmt/1.0/fmt/1.0/upload_urls';
-    assert.strictEqual(run(url, {}, {'content-type': 'application/json-rpc'}).status, 400);
-    assert.strictEqual(run(url, {}, {'content-type': 'Application/JSON; charset=utf-8'}).next, true);
-    assert.strictEqual(run(url, undefined, {'content-type': 'application/octet-stream'}).next, true);
+    assert.strictEqual(run(url, {method: 'POST', headers: json, parsed: true, body: {'../../x': 3}}).status, 400);
+    assert.strictEqual(run(url, {method: 'POST', headers: {'content-type': 'text/plain'}, body: {}}).status, 400);
+    assert.strictEqual(run(url, {method: 'POST', headers: {'content-type': 'application/json-rpc'}, body: {}}).status, 400);
+    assert.strictEqual(run(url, {method: 'POST', headers: json, parsed: false, body: {}}).status, 400);
+    assert.strictEqual(run(url, {method: 'POST', body: {}}).status, 400);
+    assert.strictEqual(run(url, {method: 'POST', headers: {'content-type': 'Application/JSON; charset=utf-8'},
+        parsed: true, body: {'conanfile.py': 3}}).next, true);
+});
+
+function forwarded(req) {
+    const sent = {headers: {'transfer-encoding': 'chunked', 'content-encoding': 'gzip'}, body: null};
+    forwardParsedBody({
+        setHeader: (name, value) => { sent.headers[name.toLowerCase()] = value; },
+        removeHeader: name => { delete sent.headers[name.toLowerCase()]; },
+        write: data => { sent.body = data; },
+    }, req);
+    return sent;
+}
+
+test('a body parsed here is written upstream with a matching length', () => {
+    for (const [headers, body, expected] of [
+        [json, {'conanfile.py': 3}, '{"conanfile.py":3}'],
+        [json, {}, '{}'],
+        [{'content-type': 'application/json; charset=utf-8'}, {a: 'é'}, '{"a":"é"}'],
+        [{'content-type': 'application/x-www-form-urlencoded'}, {a: 'b c', d: 'e'}, 'a=b%20c&d=e'],
+        [{'content-type': 'application/x-www-form-urlencoded'}, {}, ''],
+    ]) {
+        const sent = forwarded({headers, body, _body: true});
+        assert.strictEqual(sent.body, expected);
+        assert.strictEqual(sent.headers['content-length'], Buffer.byteLength(expected));
+        assert.strictEqual(sent.headers['transfer-encoding'], undefined);
+        assert.strictEqual(sent.headers['content-encoding'], undefined);
+    }
+});
+
+test('a body that was not parsed here is left to be piped', () => {
+    const sent = forwarded({headers: {'content-type': 'application/octet-stream'}, body: {}});
+    assert.strictEqual(sent.body, null);
+    assert.strictEqual(sent.headers['transfer-encoding'], 'chunked');
 });

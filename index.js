@@ -6,7 +6,7 @@ const
     { CppBuildResultsView } = require('./cpp-build-results'),
     { CppCompilerBuildResultsView, CompilerVariantsCache } = require('./cpp-compiler-build-results'),
     { is_restricted_compiler } = require('./compiler-restrictions'),
-    { guardConanApi } = require('./conan-paths'),
+    { guardConanApi, forwardParsedBody } = require('./conan-paths'),
     express = require('express'),
     { expressjwt } = require('express-jwt'),
     jwt = require('jsonwebtoken'),
@@ -70,7 +70,8 @@ async function getConanBinaries(library, version) {
                     const setOfCombinations = [];
                     _.each(jsdata, (obj, hash) => {
                         // This runs in a stream callback, where a throw would take the whole process down.
-                        if (!obj || typeof obj !== 'object' || !obj.settings || typeof obj.settings !== 'object') return;
+                        if (!obj || typeof obj !== 'object' || !obj.settings || typeof obj.settings !== 'object' ||
+                            typeof obj.settings['compiler.version'] !== 'string') return;
                         const compilerid = obj.settings['compiler.version'];
                         const compilername = compilernames[compilerid];
                         const compilertype = obj.settings['compiler'];
@@ -209,33 +210,7 @@ async function refreshCELibraries() {
 function newProxy() {
     const proxy = httpProxy.createProxyServer({});
 
-    proxy.on('proxyReq', function (proxyReq, req) {
-        if (!req.body || !Object.keys(req.body).length) {
-            return;
-        }
-
-        const contentType = proxyReq.getHeader('Content-Type');
-        let bodyData;
-
-        if (contentType === 'application/json') {
-            bodyData = JSON.stringify(req.body);
-        }
-
-        if (contentType === 'application/x-www-form-urlencoded') {
-            if (typeof req.body !== 'string') {
-                bodyData = _.map(req.body, (value, key) => {
-                    return encodeURIComponent(key) + '=' + encodeURIComponent(value);
-                }).join('&');
-            } else {
-                bodyData = req.body;
-            }
-        }
-
-        if (bodyData) {
-            proxyReq.setHeader('Content-Length', Buffer.byteLength(bodyData));
-            proxyReq.write(bodyData);
-        }
-    });
+    proxy.on('proxyReq', forwardParsedBody);
 
     return proxy;
 }
