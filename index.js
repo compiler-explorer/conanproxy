@@ -289,8 +289,10 @@ async function exportForever(bucket) {
         try {
             // If this fails, what we already know is still worth publishing.
             await reinitialize().catch((e) => console.error('Public export:', e));
-            await publicExport.run(_.flatten(_.map(availableLibrariesAndVersions, (lib, id) =>
-                _.map(lib.versions, (version) => `${id}/${version}`))));
+            const versions = _.flatten(_.map(availableLibrariesAndVersions, (lib, id) =>
+                _.map(lib.versions, (version) => `${id}/${version}`)));
+            // None at all means the packages have never been listed successfully, not that there are none.
+            if (versions.length) await publicExport.run(versions);
         } catch (e) {
             console.error('Public export:', e);
         }
