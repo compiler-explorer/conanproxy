@@ -26,7 +26,7 @@ class PublicExport {
         // eslint-disable-next-line no-undef
         const response = await fetch(url);
         const body = Buffer.from(await response.arrayBuffer());
-        if (response.status >= 400 && response.status < 500) return null;
+        if (response.status === 404) return null;
         if (!response.ok) throw new Error(`${url} returned ${response.status}`);
         return {
             body,

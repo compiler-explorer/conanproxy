@@ -64,6 +64,10 @@ async function getConanBinaries(library, version) {
                         resolve({ possibleCombinations: [], perCompiler: {} });
                         return;
                     }
+                    if (resp.statusCode !== 200) {
+                        reject(new Error(`${url} returned ${resp.statusCode}`));
+                        return;
+                    }
 
                     let jsdata = null;
                     try {
@@ -605,22 +609,22 @@ function main() {
             const data = await annotations.readAllAnnotations(req.params.libraryid, req.params.version);
             res.send(data);
         }))
-        .post('/annotations/:libraryid/:version/:buildhash', nocache, async (req, res) => {
+        .post('/annotations/:libraryid/:version/:buildhash', nocache, safely(async (req, res) => {
             const data = req.body;
             try {
                 await annotations.writeAnnotations(req.params.libraryid, req.params.version, req.params.buildhash, data);
-                res.send("OK");
             } catch(e) {
                 res.sendStatus(404);
                 return;
             }
             // The library builders write annotations right after uploading a package, so this covers both.
-            buildlogging.queueExport(`annotations/${req.params.libraryid}/${req.params.version}`);
-            buildlogging.queueExport(`binaries/${req.params.libraryid}/${req.params.version}`);
-        })
-        .post('/buildfailed', nocache, async (req, res) => {
+            await buildlogging.queueExport(`annotations/${req.params.libraryid}/${req.params.version}`);
+            await buildlogging.queueExport(`binaries/${req.params.libraryid}/${req.params.version}`);
+            res.send("OK");
+        }))
+        .post('/buildfailed', nocache, safely(async (req, res) => {
             const data = req.body;
-            buildlogging.setBuildFailed(
+            await buildlogging.setBuildFailed(
                 data.library,
                 data.library_version,
                 data.compiler,
@@ -632,7 +636,7 @@ function main() {
                 data.commithash
             );
             res.send("OK");
-        })
+        }))
         .post('/buildsuccess', nocache, async (req, res) => {
             const data = req.body;
             buildlogging.setBuildFixed(
