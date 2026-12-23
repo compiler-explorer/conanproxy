@@ -113,7 +113,8 @@ class BuildAnnotations {
                 }
             }
         } catch (e) {
-            console.error(e);
+            // No packages yet. Anything else must not pass for a complete answer.
+            if (e.code !== 'ENOENT') throw e;
         }
 
         return allAnnotations;

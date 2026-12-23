@@ -113,6 +113,36 @@ class BuildLogging {
         });
 
         await stmt.run();
+        await stmt.finalize();
+        await this.queueExport(`getlogging/${library}/${library_version}/${arch || ' '}/${now}`);
+    }
+
+    async queueExport(path) {
+        await this.connection.run('insert or replace into pending_exports (path) values (?)', path);
+    }
+
+    async listQueuedExports(limit) {
+        return this.connection.all('select id, path from pending_exports order by id desc limit ?', limit);
+    }
+
+    async removeQueuedExport(id) {
+        await this.connection.run('delete from pending_exports where id=?', id);
+    }
+
+    async listFailedVersions() {
+        return this.connection.all(
+            `select library, library_version, count(*) failures
+               from latest
+              where success=0
+              group by library, library_version`);
+    }
+
+    async listFailuresForVersion(library, library_version) {
+        return this.connection.all(
+            `select compiler, compiler_version, arch, libcxx, compiler_flags, build_dt
+               from latest
+              where library=? and library_version=? and success=0
+              order by compiler, compiler_version`, library, library_version);
     }
 
     async listBuilds() {

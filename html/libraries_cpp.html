@@ -48,27 +48,13 @@
             xhr.send();
         }
 
-        function fetchDownloadUrls(libraryid, version, buildhash, callback) {
-            const url = urlprefix + '/v1/conans/' + libraryid + '/' + version + '/' + libraryid + '/' + version + '/packages/' + buildhash + '/download_urls';
-
-            const xhr = new XMLHttpRequest();
-            xhr.open('GET', url);
-            xhr.setRequestHeader('Content-Type', 'application/json');
-            xhr.onload = () => {
-                const info = JSON.parse(xhr.responseText);
-
-                callback(info);
-            };
-            xhr.send();
-        }
-
         function requestAnnotations(libraryid, version, who) {
             const buildhash = who.parent().data('hash');
             const xhr = new XMLHttpRequest();
-            xhr.open('GET', urlprefix + '/annotations/' + libraryid + '/' + version + '/' + buildhash);
-            xhr.setRequestHeader('Content-Type', 'application/json');
+            xhr.open('GET', urlprefix + '/annotations/' + libraryid + '/' + encodeURIComponent(version));
             xhr.onload = () => {
-                const info = JSON.parse(xhr.responseText);
+                const build = JSON.parse(xhr.responseText).find(build => build.buildhash === buildhash);
+                const info = build ? build.annotation : {};
                 who.data('annotations', info);
 
                 let content = "";
@@ -77,14 +63,8 @@
                     if (key !== 'error') content += key + ": " + info[key] + "<br />";
                 });
 
-                fetchDownloadUrls(libraryid, version, buildhash, function(urls) {
-                    Object.keys(urls).forEach(filename => {
-                        content += "<a href='" + urls[filename] + "'>" + filename + "</a><br />";
-                    });
-
-                    who.data('content', content);
-                    who.popover('toggle');
-                });
+                who.data('content', content);
+                who.popover('toggle');
             };
             xhr.send();
         }
@@ -93,7 +73,7 @@
             $("button.moreinfobtn").popover('dispose');
 
             const xhr = new XMLHttpRequest();
-            xhr.open('GET', urlprefix + '/binaries/' + libraryId + '/' + libraryVersion);
+            xhr.open('GET', urlprefix + '/binaries/' + libraryId + '/' + encodeURIComponent(libraryVersion));
             xhr.setRequestHeader('Content-Type', 'application/json');
             xhr.onload = () => {
                 const info = JSON.parse(xhr.responseText);
@@ -127,7 +107,7 @@
                     if (compilerId === 'cshared') {
                         row.find('.compilername').html('Any (C .so)');
                     } else {
-                        row.find('.compilername').html(compiler.name);
+                        row.find('.compilername').text(compiler.name || compilerId);
                     }
                     row.find('.compilername').data('compilerid', compilerId);
 

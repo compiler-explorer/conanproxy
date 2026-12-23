@@ -7,95 +7,52 @@
     <link rel="stylesheet" href="./conan.css" />
     <script language="Javascript">
         const urlprefix = "";
-        let failedbuilds = [];
 
-        function fetchFailedBuilds() {
+        function getJson(path, onload) {
             const xhr = new XMLHttpRequest();
-            xhr.open('GET', urlprefix + '/allfailedbuilds');
-            xhr.setRequestHeader('Content-Type', 'application/json');
-            xhr.onload = () => {
-                failedbuilds = JSON.parse(xhr.responseText);
-
-                for (let failedBuild of failedbuilds) {
-                    const libraryId = failedBuild.library;
-                    const versionId = failedBuild.library_version;
-
-                    let matrixNode = $("#" + libraryId + " ");
-                    if (!matrixNode.length) {
-                        const librariesNode = $('#libraries tbody');
-                        const row = $("<tr class='libraryrow'><td class='libraryname' /><td class='libraryversions' /></tr>");
-                        row.find('.libraryname').html(libraryId);
-                        const versionlink = $("<a class='libraryversion' />");
-                        versionlink.data('libraryId', libraryId);
-                        versionlink.data('versionId', versionId);
-                        versionlink.data('version', versionId);
-                        versionlink.attr('href', "javascript:;");
-                        versionlink.html(versionId);
-                        versionlink.click(toggleMatrix);
-
-                        row.find('.libraryversions').append(versionlink);
-                        librariesNode.append(row);
-
-                        matrixNode = $("<tr class='libraryfailedbuilds'><td colspan='2' class='libraryfailedbuilds' /></tr>");
-                        matrixNode.attr("id", libraryId);
-                        matrixNode.hide();
-
-                        librariesNode.append(matrixNode);
-                    }
-                }
-
-                onLibrariesLoaded();
-            };
+            xhr.open('GET', urlprefix + path);
+            xhr.onload = () => onload(JSON.parse(xhr.responseText));
             xhr.send();
+        }
+
+        function addLibrary(libraryId, name) {
+            const row = $("<tr class='libraryrow'><td class='libraryname' /><td class='libraryversions' /></tr>");
+            row.find('.libraryname').text(name);
+
+            const matrixNode = $("<tr class='libraryfailedbuilds'><td colspan='2' class='libraryfailedbuilds' /></tr>");
+            matrixNode.attr("id", libraryId);
+            matrixNode.hide();
+
+            $('#libraries tbody').first().append(row, matrixNode);
+        }
+
+        function addVersion(libraryId, version) {
+            const versionlink = $("<a class='libraryversion' />");
+            versionlink.attr('href', "javascript:;");
+            versionlink.text(version);
+            versionlink.click(() => toggleMatrixOfLibVer(libraryId, version));
+            $("#" + libraryId).prev().find('.libraryversions').append(versionlink);
         }
 
         function refreshLibraries() {
-            const xhr = new XMLHttpRequest();
-            xhr.open('GET', urlprefix + '/libraries');
-            xhr.setRequestHeader('Content-Type', 'application/json');
-            xhr.onload = () => {
-                const info = JSON.parse(xhr.responseText);
-                const librariesNode = $('#libraries tbody');
-                librariesNode.html("");
-
+            getJson('/libraries', info => {
                 Object.keys(info).forEach(libraryId => {
-                    const library = info[libraryId];
-                    const row = $("<tr class='libraryrow'><td class='libraryname' /><td class='libraryversions' /></tr>");
-                    row.attr('id', library.name);
-                    row.find('.libraryname').html(library.name);
-                    Object.keys(library.versions).forEach(versionId => {
-                        const version = library.versions[versionId];
-                        const versionlink = $("<a class='libraryversion' />");
-                        versionlink.data('libraryId', libraryId);
-                        versionlink.data('versionId', versionId);
-                        versionlink.data('version', version);
-                        versionlink.attr('href', "javascript:;");
-                        versionlink.html(version);
-                        versionlink.click(toggleMatrix);
-
-                        row.find('.libraryversions').append(versionlink);
-                    });
-                    librariesNode.append(row);
-
-                    const matrixNode = $("<tr class='libraryfailedbuilds'><td colspan='2' class='libraryfailedbuilds' /></tr>");
-                    matrixNode.attr("id", libraryId);
-                    matrixNode.hide();
-                    librariesNode.append(matrixNode);
+                    addLibrary(libraryId, info[libraryId].name);
+                    Object.values(info[libraryId].versions).forEach(version => addVersion(libraryId, version));
                 });
-            };
-            xhr.send();
-        }
 
-        function downloadLogging(build) {
-            const url = window.URL.createObjectURL(blob);
-            const a = document.createElement('a');
-            a.style.display = 'none';
-            a.href = url;
-            // the filename you want
-            a.download = 'todo-1.json';
-            document.body.appendChild(a);
-            a.click();
-            window.URL.revokeObjectURL(url);
+                // Libraries and versions that never built have no packages, so only the failures know about them.
+                getJson('/failures', failures => {
+                    for (const failed of failures) {
+                        const library = info[failed.library];
+                        if (library && Object.values(library.versions).includes(failed.library_version)) continue;
+                        if (!$("#" + failed.library).length) addLibrary(failed.library, failed.library);
+                        addVersion(failed.library, failed.library_version);
+                    }
+
+                    onLibrariesLoaded();
+                });
+            });
         }
 
         function formatDateTime(dt) {
@@ -111,6 +68,10 @@
         }
 
         function toggleMatrixOfLibVer(libraryId, version) {
+            getJson('/failures/' + libraryId + '/' + encodeURIComponent(version), builds => showMatrix(libraryId, version, builds));
+        }
+
+        function showMatrix(libraryId, version, failedbuilds) {
             const matrixNode = $("#" + libraryId + " ");
             const matrixNodeTD = matrixNode.find("td.libraryfailedbuilds");
             matrixNodeTD.html("");
@@ -131,42 +92,31 @@
             header.append(th);
 
             // rows
-            for (let idx in failedbuilds) {
-                const build = failedbuilds[idx];
-                // library, library_version, compiler, compiler_version, arch, libcxx, compiler_flags, success, build_dt
-                if ((build.library === libraryId) && (build.library_version === version)) {
-                    const row = $("<tr class='failedbuildsrow'><th class='compilername' scope='row' /></tr>");
-                    row.append("<td class='dt' />");
-                    row.append("<td class='arch' />");
-                    row.append("<td class='libcxx' />");
-                    row.append("<td class='extraflags' />");
-                    row.append("<td class='logging' />");
+            for (const build of failedbuilds) {
+                const row = $("<tr class='failedbuildsrow'><th class='compilername' scope='row' /></tr>");
+                row.append("<td class='dt' />");
+                row.append("<td class='arch' />");
+                row.append("<td class='libcxx' />");
+                row.append("<td class='extraflags' />");
+                row.append("<td class='logging' />");
 
-                    row.find('.compilername').html(build.compiler_version);
-                    row.find('.dt').html(formatDateTime(build.build_dt));
-                    row.find('.arch').html(build.arch);
-                    row.find('.libcxx').html(build.libcxx);
-                    row.find('.extraflags').html(build.compiler_flags);
+                row.find('.compilername').text(build.compiler_version);
+                row.find('.dt').text(formatDateTime(build.build_dt));
+                row.find('.arch').text(build.arch);
+                row.find('.libcxx').text(build.libcxx);
+                row.find('.extraflags').text(build.compiler_flags);
 
-                    const downloadlink = $("<a />");
-                    downloadlink.attr("href", urlprefix + "/getlogging/" + build.library + "/" + build.library_version + "/" + (build.arch || '%20') + '/' + build.build_dt);
-                    downloadlink.html("logging");
-                    row.find('.logging').append(downloadlink);
+                const downloadlink = $("<a />");
+                const logpath = [libraryId, version, build.arch || ' ', build.build_dt].map(encodeURIComponent).join('/');
+                downloadlink.attr("href", urlprefix + "/getlogging/" + logpath);
+                downloadlink.text("logging");
+                row.find('.logging').append(downloadlink);
 
-                    matrixTable.find('tbody').append(row);
-                }
+                matrixTable.find('tbody').append(row);
             }
 
             matrixNodeTD.append(matrixTable);
             matrixNode.show();
-        }
-
-        function toggleMatrix() {
-            const versionlink = $(this);
-            const libraryId = versionlink.data('libraryId');
-            const version = versionlink.data('version');
-
-            toggleMatrixOfLibVer(libraryId, version);
         }
 
         function onLibrariesLoaded() {
@@ -182,7 +132,6 @@
 
         $(document).ready(() => {
             refreshLibraries();
-            fetchFailedBuilds();
         });
     </script>
     <title>CE - Failed builds</title>
